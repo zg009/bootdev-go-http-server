@@ -11,8 +11,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/joho/godotenv"
 	_ "github.com/lib/pq"
+	"github.com/zg009/chirpy/internal/auth"
 	"github.com/zg009/chirpy/internal/database"
 )
 
@@ -77,74 +79,49 @@ func respondWithError(w http.ResponseWriter, code int, msg string) {
 	w.Write(dat)
 }
 
-func validateChirp(w http.ResponseWriter, r *http.Request) {
-	type parameters struct {
-		Body string `json:"body"`
-	}
-
-	decoder := json.NewDecoder(r.Body)
-	params := parameters{}
-	err := decoder.Decode(&params)
-	if err != nil {
-		respondWithError(w, http.StatusInternalServerError, "Something went wrong")
-		return
-	}
-
-	if len(params.Body) > 140 {
-		respondWithError(w, 400, "Chirp is too long")
-		return
-	}
-
-	bodySlice := strings.Split(params.Body, " ")
-
-	newStrSlices := make([]string, len(bodySlice))
-	for _, str := range bodySlice {
-		lowerStr := strings.ToLower(str)
-		if lowerStr == "kerfuffle" || lowerStr == "fornax" || lowerStr == "sharbert" {
-			newStrSlices = append(newStrSlices, "****")
-		} else {
-			newStrSlices = append(newStrSlices, str)
-		}
-	}
-	newStr := strings.TrimSpace(strings.Join(newStrSlices, " "))
-
-	type valid struct {
-		CleanedBody string `json:"cleaned_body"`
-	}
-
-	respBody := valid{
-		CleanedBody: newStr,
-	}
-
-	data, err := json.Marshal(respBody)
-	if err != nil {
-		respondWithError(w, http.StatusInternalServerError, "Something went wrong")
-		return
-	}
-
-	w.Header().Set("content-type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	w.Write(data)
-}
-
-func (cfg *apiConfig) createUser() func(w http.ResponseWriter, r *http.Request) {
+func (cfg *apiConfig) createChirp() func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
-		type params struct {
-			Email string `json:"email"`
+		type parameters struct {
+			Body   string `json:"body"`
+			UserId string `json:"user_id"`
 		}
 		defer r.Body.Close()
 
-		var email params
 		decoder := json.NewDecoder(r.Body)
-		err := decoder.Decode(&email)
+		params := parameters{}
+		err := decoder.Decode(&params)
 		if err != nil {
-			respondWithError(w, 500, "could not decode request body")
+			respondWithError(w, http.StatusInternalServerError, "Something went wrong")
 			return
 		}
 
-		user, err := cfg.dbQueries.CreateUser(r.Context(), email.Email)
+		if len(params.Body) > 140 {
+			respondWithError(w, 400, "Chirp is too long")
+			return
+		}
+
+		bodySlice := strings.Split(params.Body, " ")
+
+		newStrSlices := make([]string, len(bodySlice))
+		for _, str := range bodySlice {
+			lowerStr := strings.ToLower(str)
+			if lowerStr == "kerfuffle" || lowerStr == "fornax" || lowerStr == "sharbert" {
+				newStrSlices = append(newStrSlices, "****")
+			} else {
+				newStrSlices = append(newStrSlices, str)
+			}
+		}
+		newStr := strings.TrimSpace(strings.Join(newStrSlices, " "))
+
+		userId, err := uuid.Parse(params.UserId)
 		if err != nil {
-			respondWithError(w, 500, "could not create user")
+			respondWithError(w, 500, "could not parse user id")
+			return
+		}
+
+		chirp, err := cfg.dbQueries.CreateChirp(r.Context(), database.CreateChirpParams{Body: newStr, UserID: userId})
+		if err != nil {
+			respondWithError(w, 500, "could not create chirp")
 			return
 		}
 
@@ -152,14 +129,72 @@ func (cfg *apiConfig) createUser() func(w http.ResponseWriter, r *http.Request) 
 			Id        string `json:"id"`
 			CreatedAt string `json:"created_at"`
 			UpdatedAt string `json:"updated_at"`
-			Email     string `json:"email"`
+			Body      string `json:"body"`
+			UserId    string `json:"user_id"`
 		}
 
 		resp := responseStruct{
-			Id:        user.ID.String(),
-			CreatedAt: user.CreatedAt.UTC().Format(time.RFC3339),
-			UpdatedAt: user.UpdatedAt.UTC().Format(time.RFC3339),
-			Email:     user.Email,
+			Id:        chirp.ID.String(),
+			CreatedAt: chirp.CreatedAt.UTC().Format(time.RFC3339),
+			UpdatedAt: chirp.UpdatedAt.UTC().Format(time.RFC3339),
+			Body:      chirp.Body,
+			UserId:    chirp.UserID.String(),
+		}
+
+		data, err := json.Marshal(&resp)
+		if err != nil {
+			respondWithError(w, http.StatusInternalServerError, "Something went wrong")
+			return
+		}
+
+		w.Header().Set("content-type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		w.Write(data)
+	}
+}
+
+func (cfg *apiConfig) createUser() func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		type User struct {
+			Email    string `json:"email"`
+			Password string `json:"password"`
+		}
+		defer r.Body.Close()
+
+		var user User
+		decoder := json.NewDecoder(r.Body)
+		err := decoder.Decode(&user)
+		if err != nil {
+			respondWithError(w, 500, "could not decode request body")
+			return
+		}
+
+		hashedPassword, err := auth.HashPassword(user.Password)
+		if err != nil {
+			respondWithError(w, 500, "failed to hash provided password")
+			return
+		}
+		dbUser, err := cfg.dbQueries.CreateUser(r.Context(), database.CreateUserParams{
+			Email:          user.Email,
+			HashedPassword: hashedPassword,
+		})
+		if err != nil {
+			respondWithError(w, 500, "could not create user")
+			return
+		}
+
+		type responseUser struct {
+			Id        string `json:"id"`
+			CreatedAt string `json:"created_at"`
+			UpdatedAt string `json:"updated_at"`
+			Email     string `json:"email"`
+		}
+
+		resp := responseUser{
+			Id:        dbUser.ID.String(),
+			CreatedAt: dbUser.CreatedAt.UTC().Format(time.RFC3339),
+			UpdatedAt: dbUser.UpdatedAt.UTC().Format(time.RFC3339),
+			Email:     dbUser.Email,
 		}
 
 		data, err := json.Marshal(&resp)
@@ -170,6 +205,142 @@ func (cfg *apiConfig) createUser() func(w http.ResponseWriter, r *http.Request) 
 
 		w.Header().Set("content-type", "application/json")
 		w.WriteHeader(http.StatusCreated)
+		w.Write(data)
+	}
+}
+
+func (cfg *apiConfig) getChirp() func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		chirpId := r.PathValue("chirpID")
+		if chirpId == "" {
+			respondWithError(w, 404, "path for chirp not found")
+			return
+		}
+
+		chirpUuid, err := uuid.Parse(chirpId)
+		if err != nil {
+			respondWithError(w, 500, "could not parse id to uuid")
+			return
+		}
+		chirp, err := cfg.dbQueries.GetChirp(r.Context(), chirpUuid)
+		if err != nil {
+			respondWithError(w, 404, "could not locate chirp with id")
+			return
+		}
+		type Chirp struct {
+			Id        string `json:"id"`
+			CreatedAt string `json:"created_at"`
+			UpdatedAt string `json:"updated_at"`
+			Body      string `json:"body"`
+			UserId    string `json:"user_id"`
+		}
+		responseChirp := Chirp{
+			Id:        chirp.ID.String(),
+			CreatedAt: chirp.CreatedAt.UTC().Format(time.RFC3339),
+			UpdatedAt: chirp.UpdatedAt.UTC().Format(time.RFC3339),
+			Body:      chirp.Body,
+			UserId:    chirp.UserID.String(),
+		}
+		data, err := json.Marshal(responseChirp)
+		if err != nil {
+			respondWithError(w, 500, "could not cast chirp to json")
+			return
+		}
+		w.Header().Set("content-type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write(data)
+	}
+}
+
+func (cfg *apiConfig) getAllChirps() func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		chirps, err := cfg.dbQueries.GetAllChirps(r.Context())
+		if err != nil {
+			respondWithError(w, 500, "could not fetch all chirps")
+			return
+		}
+
+		type Chirp struct {
+			Id        string `json:"id"`
+			CreatedAt string `json:"created_at"`
+			UpdatedAt string `json:"updated_at"`
+			Body      string `json:"body"`
+			UserId    string `json:"user_id"`
+		}
+
+		responseChirps := make([]Chirp, 0, len(chirps))
+
+		for _, chirp := range chirps {
+			responseChirps = append(responseChirps, Chirp{
+				Id:        chirp.ID.String(),
+				CreatedAt: chirp.CreatedAt.UTC().Format(time.RFC3339),
+				UpdatedAt: chirp.UpdatedAt.UTC().Format(time.RFC3339),
+				Body:      chirp.Body,
+				UserId:    chirp.UserID.String(),
+			})
+		}
+
+		data, err := json.Marshal(responseChirps)
+		if err != nil {
+			respondWithError(w, 500, "failed to convert chirps to json internally")
+			return
+		}
+		w.Header().Set("content-type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write(data)
+	}
+}
+
+func (cfg *apiConfig) Login() func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		type User struct {
+			Email    string `json:"email"`
+			Password string `json:"password"`
+		}
+		defer r.Body.Close()
+
+		var user User
+		decoder := json.NewDecoder(r.Body)
+		err := decoder.Decode(&user)
+		if err != nil {
+			respondWithError(w, 500, "could not decode request body")
+			return
+		}
+
+		dbUser, err := cfg.dbQueries.GetUserByEmail(r.Context(), user.Email)
+		if err != nil {
+			respondWithError(w, 401, "Incorrect email or password")
+			return
+		}
+
+		validate, err := auth.CheckPasswordHash(user.Password, dbUser.HashedPassword)
+		if !validate || err != nil {
+			respondWithError(w, 401, "Incorrect email or password")
+			return
+		}
+
+		type responseUser struct {
+			Id        string `json:"id"`
+			CreatedAt string `json:"created_at"`
+			UpdatedAt string `json:"updated_at"`
+			Email     string `json:"email"`
+		}
+
+		resp := responseUser{
+			Id:        dbUser.ID.String(),
+			CreatedAt: dbUser.CreatedAt.UTC().Format(time.RFC3339),
+			UpdatedAt: dbUser.UpdatedAt.UTC().Format(time.RFC3339),
+			Email:     dbUser.Email,
+		}
+
+		data, err := json.Marshal(&resp)
+		if err != nil {
+			respondWithError(w, 500, "could not marshal user type")
+			return
+		}
+
+		w.Header().Set("content-type", "application/json")
+		w.WriteHeader(http.StatusOK)
 		w.Write(data)
 	}
 }
@@ -190,10 +361,13 @@ func main() {
 		platform:  platform,
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/login", apiCfg.Login())
+	mux.HandleFunc("GET /api/chirps/{chirpID}", apiCfg.getChirp())
+	mux.HandleFunc("GET /api/chirps", apiCfg.getAllChirps())
+	mux.HandleFunc("POST /api/chirps", apiCfg.createChirp())
 	mux.HandleFunc("POST /api/users", apiCfg.createUser())
 	mux.HandleFunc("GET /admin/metrics", apiCfg.middlewareMetricsGet())
 	mux.HandleFunc("POST /admin/reset", apiCfg.middlewareReset())
-	mux.HandleFunc("POST /api/validate_chirp", validateChirp)
 	mux.Handle("/app/", apiCfg.middlewareMetricsInc(http.StripPrefix("/app", http.FileServer(http.Dir("./")))))
 	mux.HandleFunc("GET /api/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Add("content-type", "text/plain; charset=utf-8")
