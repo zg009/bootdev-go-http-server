@@ -2,6 +2,9 @@ package auth
 
 import (
 	"errors"
+	"net/http"
+	"regexp"
+	"strings"
 	"time"
 
 	"github.com/alexedwards/argon2id"
@@ -33,7 +36,7 @@ func MakeJWT(userID uuid.UUID, tokenSecret string, expiresIn time.Duration) (str
 		Subject:   userID.String(),
 	}
 	token := jwt.NewWithClaims(method, registeredClaims)
-	return token.SignedString(tokenSecret)
+	return token.SignedString([]byte(tokenSecret))
 }
 
 func ValidateJWT(tokenString, tokenSecret string) (uuid.UUID, error) {
@@ -62,9 +65,25 @@ func ValidateJWT(tokenString, tokenSecret string) (uuid.UUID, error) {
 
 	// Parse the userID from the Subject claim
 	userID, err := uuid.Parse(claims.Subject)
+
 	if err != nil {
 		return uuid.Nil, err
 	}
 
 	return userID, nil
+}
+
+func GetBearerToken(headers http.Header) (string, error) {
+	authHeader := headers.Get("Authorization")
+	if authHeader == "" {
+		return "", errors.New("no authorization header found")
+	}
+	r, _ := regexp.Compile(`Bearer .*$`)
+	appropriate := r.MatchString(authHeader)
+	if !appropriate {
+		return "", errors.New("auth header does not match 'Bearer TOKEN'")
+	}
+	res := strings.Split(authHeader, " ")
+	token := res[1]
+	return token, nil
 }

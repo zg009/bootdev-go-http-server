@@ -19,6 +19,7 @@ import (
 )
 
 type apiConfig struct {
+	secret         string
 	dbQueries      *database.Queries
 	fileserverHits atomic.Int32
 	platform       string
@@ -82,14 +83,25 @@ func respondWithError(w http.ResponseWriter, code int, msg string) {
 func (cfg *apiConfig) createChirp() func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		type parameters struct {
-			Body   string `json:"body"`
-			UserId string `json:"user_id"`
+			Body string `json:"body"`
 		}
 		defer r.Body.Close()
 
+		token, err := auth.GetBearerToken(r.Header)
+		if err != nil {
+			respondWithError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+
+		userId, err := auth.ValidateJWT(token, cfg.secret)
+		if err != nil {
+			respondWithError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+
 		decoder := json.NewDecoder(r.Body)
 		params := parameters{}
-		err := decoder.Decode(&params)
+		err = decoder.Decode(&params)
 		if err != nil {
 			respondWithError(w, http.StatusInternalServerError, "Something went wrong")
 			return
@@ -112,12 +124,6 @@ func (cfg *apiConfig) createChirp() func(w http.ResponseWriter, r *http.Request)
 			}
 		}
 		newStr := strings.TrimSpace(strings.Join(newStrSlices, " "))
-
-		userId, err := uuid.Parse(params.UserId)
-		if err != nil {
-			respondWithError(w, 500, "could not parse user id")
-			return
-		}
 
 		chirp, err := cfg.dbQueries.CreateChirp(r.Context(), database.CreateChirpParams{Body: newStr, UserID: userId})
 		if err != nil {
@@ -294,8 +300,9 @@ func (cfg *apiConfig) getAllChirps() func(w http.ResponseWriter, r *http.Request
 func (cfg *apiConfig) Login() func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		type User struct {
-			Email    string `json:"email"`
-			Password string `json:"password"`
+			Email     string `json:"email"`
+			Password  string `json:"password"`
+			ExpInSecs int    `json:"expires_in_seconds,omitempty"`
 		}
 		defer r.Body.Close()
 
@@ -319,11 +326,24 @@ func (cfg *apiConfig) Login() func(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		newExpInSecs := user.ExpInSecs
+		if newExpInSecs == 0 || newExpInSecs > 3600 {
+			newExpInSecs = 3600
+		}
+
+		token, err := auth.MakeJWT(dbUser.ID, cfg.secret, time.Second*time.Duration(newExpInSecs))
+
+		if err != nil {
+			respondWithError(w, 500, "failed to create auth token")
+			return
+		}
+
 		type responseUser struct {
 			Id        string `json:"id"`
 			CreatedAt string `json:"created_at"`
 			UpdatedAt string `json:"updated_at"`
 			Email     string `json:"email"`
+			Token     string `json:"token"`
 		}
 
 		resp := responseUser{
@@ -331,6 +351,7 @@ func (cfg *apiConfig) Login() func(w http.ResponseWriter, r *http.Request) {
 			CreatedAt: dbUser.CreatedAt.UTC().Format(time.RFC3339),
 			UpdatedAt: dbUser.UpdatedAt.UTC().Format(time.RFC3339),
 			Email:     dbUser.Email,
+			Token:     token,
 		}
 
 		data, err := json.Marshal(&resp)
@@ -349,6 +370,7 @@ func main() {
 	godotenv.Load()
 	dbURL := os.Getenv("DB_URL")
 	platform := os.Getenv("PLATFORM")
+	secret := os.Getenv("SERVER_SECRET")
 	db, err := sql.Open("postgres", dbURL)
 	if err != nil {
 		log.Fatalf("failed to open db with err: %v\n", err)
@@ -359,6 +381,7 @@ func main() {
 	apiCfg := apiConfig{
 		dbQueries: dbQueries,
 		platform:  platform,
+		secret:    secret,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/login", apiCfg.Login())
