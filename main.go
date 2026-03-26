@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -263,10 +264,38 @@ func (cfg *apiConfig) getChirp() func(w http.ResponseWriter, r *http.Request) {
 
 func (cfg *apiConfig) GetAllChirps() func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
-		chirps, err := cfg.dbQueries.GetAllChirps(r.Context())
-		if err != nil {
-			respondWithError(w, 500, "could not fetch all chirps")
-			return
+		authorId := r.URL.Query().Get("author_id")
+
+		var err error
+		var chirps []database.Chirp
+		if authorId == "" {
+			chirps, err = cfg.dbQueries.GetAllChirps(r.Context())
+			if err != nil {
+				respondWithError(w, 500, "could not fetch all chirps")
+				return
+			}
+		} else {
+			authorUuid, err := uuid.Parse(authorId)
+			if err != nil {
+				respondWithError(w, 404, err.Error())
+				return
+			}
+			chirps, err = cfg.dbQueries.GetAllChirpsByAuthor(r.Context(), authorUuid)
+			if err != nil {
+				respondWithError(w, 500, "could not fetch all chirps")
+				return
+			}
+		}
+
+		order := r.URL.Query().Get("sort")
+
+		// sortedSlices := make([]database.Chirp, 0, len(chirps))
+		if order == "desc" {
+			sort.Slice(chirps, func(i, j int) bool {
+				return chirps[i].CreatedAt.After(chirps[j].CreatedAt)
+			})
+		} else {
+			sort.Slice(chirps, func(i, j int) bool { return chirps[j].CreatedAt.After(chirps[i].CreatedAt) })
 		}
 
 		type Chirp struct {
