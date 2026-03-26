@@ -4,7 +4,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
@@ -93,7 +92,22 @@ func GetBearerToken(headers http.Header) (string, error) {
 
 func MakeRefreshToken() string {
 	s := make([]byte, 32)
-	n, _ := rand.Read(s)
-	fmt.Printf("filled s with %d", n)
+	rand.Read(s)
+	// fmt.Printf("filled s with %d", n)
 	return hex.EncodeToString(s)
+}
+
+func GetApiKey(headers http.Header) (string, error) {
+	authHeader := headers.Get("Authorization")
+	if authHeader == "" {
+		return "", errors.New("no authorization header found")
+	}
+	r, _ := regexp.Compile(`ApiKey .*$`)
+	appropriate := r.MatchString(authHeader)
+	if !appropriate {
+		return "", errors.New("auth header does not match 'ApiKey POLKA_KEY'")
+	}
+	res := strings.Split(authHeader, " ")
+	polkaKey := strings.TrimSpace(res[1])
+	return polkaKey, nil
 }

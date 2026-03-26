@@ -23,6 +23,7 @@ type apiConfig struct {
 	dbQueries      *database.Queries
 	fileserverHits atomic.Int32
 	platform       string
+	polkaKey       string
 }
 
 func (a *apiConfig) middlewareMetricsInc(next http.Handler) http.Handler {
@@ -80,7 +81,7 @@ func respondWithError(w http.ResponseWriter, code int, msg string) {
 	w.Write(dat)
 }
 
-func (cfg *apiConfig) createChirp() func(w http.ResponseWriter, r *http.Request) {
+func (cfg *apiConfig) CreateChirp() func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		type parameters struct {
 			Body string `json:"body"`
@@ -159,7 +160,7 @@ func (cfg *apiConfig) createChirp() func(w http.ResponseWriter, r *http.Request)
 	}
 }
 
-func (cfg *apiConfig) createUser() func(w http.ResponseWriter, r *http.Request) {
+func (cfg *apiConfig) CreateUser() func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		type User struct {
 			Email    string `json:"email"`
@@ -190,17 +191,19 @@ func (cfg *apiConfig) createUser() func(w http.ResponseWriter, r *http.Request) 
 		}
 
 		type responseUser struct {
-			Id        string `json:"id"`
-			CreatedAt string `json:"created_at"`
-			UpdatedAt string `json:"updated_at"`
-			Email     string `json:"email"`
+			Id          string `json:"id"`
+			CreatedAt   string `json:"created_at"`
+			UpdatedAt   string `json:"updated_at"`
+			Email       string `json:"email"`
+			IsChirpyRed bool   `json:"is_chirpy_red"`
 		}
 
 		resp := responseUser{
-			Id:        dbUser.ID.String(),
-			CreatedAt: dbUser.CreatedAt.UTC().Format(time.RFC3339),
-			UpdatedAt: dbUser.UpdatedAt.UTC().Format(time.RFC3339),
-			Email:     dbUser.Email,
+			Id:          dbUser.ID.String(),
+			CreatedAt:   dbUser.CreatedAt.UTC().Format(time.RFC3339),
+			UpdatedAt:   dbUser.UpdatedAt.UTC().Format(time.RFC3339),
+			Email:       dbUser.Email,
+			IsChirpyRed: dbUser.IsChirpyRed,
 		}
 
 		data, err := json.Marshal(&resp)
@@ -258,7 +261,7 @@ func (cfg *apiConfig) getChirp() func(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (cfg *apiConfig) getAllChirps() func(w http.ResponseWriter, r *http.Request) {
+func (cfg *apiConfig) GetAllChirps() func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		chirps, err := cfg.dbQueries.GetAllChirps(r.Context())
 		if err != nil {
@@ -349,6 +352,7 @@ func (cfg *apiConfig) Login() func(w http.ResponseWriter, r *http.Request) {
 			Email        string `json:"email"`
 			Token        string `json:"token"`
 			RefreshToken string `json:"refresh_token"`
+			IsChirpyRed  bool   `json:"is_chirpy_red"`
 		}
 
 		resp := responseUser{
@@ -358,6 +362,7 @@ func (cfg *apiConfig) Login() func(w http.ResponseWriter, r *http.Request) {
 			Email:        dbUser.Email,
 			Token:        token,
 			RefreshToken: refreshToken.Token,
+			IsChirpyRed:  dbUser.IsChirpyRed,
 		}
 
 		data, err := json.Marshal(&resp)
@@ -511,6 +516,7 @@ func (cfg *apiConfig) UpdateUser() func(w http.ResponseWriter, r *http.Request) 
 			Email        string `json:"email"`
 			Token        string `json:"token"`
 			RefreshToken string `json:"refresh_token"`
+			IsChirpyRed  bool   `json:"is_chirpy_red"`
 		}
 
 		resp := responseUser{
@@ -520,6 +526,7 @@ func (cfg *apiConfig) UpdateUser() func(w http.ResponseWriter, r *http.Request) 
 			Email:        dbUser.Email,
 			Token:        token,
 			RefreshToken: refreshToken.Token,
+			IsChirpyRed:  dbUser.IsChirpyRed,
 		}
 
 		data, err := json.Marshal(&resp)
@@ -582,11 +589,61 @@ func (cfg *apiConfig) DeleteChirp() func(w http.ResponseWriter, r *http.Request)
 	}
 }
 
+func (cfg *apiConfig) UpgradeChirpy() func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		polkaKey, err := auth.GetApiKey(r.Header)
+		if err != nil {
+			respondWithError(w, 401, err.Error())
+			return
+		}
+
+		if polkaKey != cfg.polkaKey {
+			respondWithError(w, 401, "denied")
+			return
+		}
+
+		type PolkaData struct {
+			UserID uuid.UUID `json:"user_id"`
+		}
+
+		type PolkaEvent struct {
+			Event string    `json:"event"`
+			Data  PolkaData `json:"data"`
+		}
+
+		var event PolkaEvent
+		decoder := json.NewDecoder(r.Body)
+		err = decoder.Decode(&event)
+		if err != nil {
+			respondWithError(w, 500, "could not decode request body")
+			return
+		}
+		// fmt.Printf("%q", event.Event)
+		if event.Event != "user.upgraded" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		// fmt.Printf("%q", event.Data.UserID)
+		err = cfg.dbQueries.ChangeChirpyRedStatus(r.Context(), database.ChangeChirpyRedStatusParams{
+			ID:          event.Data.UserID,
+			IsChirpyRed: true,
+		})
+
+		if err != nil {
+			respondWithError(w, http.StatusNotFound, err.Error())
+			return
+		}
+
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
 func main() {
 	godotenv.Load()
 	dbURL := os.Getenv("DB_URL")
 	platform := os.Getenv("PLATFORM")
 	secret := os.Getenv("SERVER_SECRET")
+	polkaKey := os.Getenv("POLKA_KEY")
 	db, err := sql.Open("postgres", dbURL)
 	if err != nil {
 		log.Fatalf("failed to open db with err: %v\n", err)
@@ -598,17 +655,23 @@ func main() {
 		dbQueries: dbQueries,
 		platform:  platform,
 		secret:    secret,
+		polkaKey:  polkaKey,
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("DELETE /api/chirps/{chirpID}", apiCfg.DeleteChirp())
+	mux.HandleFunc("POST /api/polka/webhooks", apiCfg.UpgradeChirpy())
+
 	mux.HandleFunc("PUT /api/users", apiCfg.UpdateUser())
+	mux.HandleFunc("POST /api/users", apiCfg.CreateUser())
+
 	mux.HandleFunc("POST /api/revoke", apiCfg.Revoke())
 	mux.HandleFunc("POST /api/refresh", apiCfg.Refresh())
 	mux.HandleFunc("POST /api/login", apiCfg.Login())
+
 	mux.HandleFunc("GET /api/chirps/{chirpID}", apiCfg.getChirp())
-	mux.HandleFunc("GET /api/chirps", apiCfg.getAllChirps())
-	mux.HandleFunc("POST /api/chirps", apiCfg.createChirp())
-	mux.HandleFunc("POST /api/users", apiCfg.createUser())
+	mux.HandleFunc("GET /api/chirps", apiCfg.GetAllChirps())
+	mux.HandleFunc("POST /api/chirps", apiCfg.CreateChirp())
+	mux.HandleFunc("DELETE /api/chirps/{chirpID}", apiCfg.DeleteChirp())
+
 	mux.HandleFunc("GET /admin/metrics", apiCfg.middlewareMetricsGet())
 	mux.HandleFunc("POST /admin/reset", apiCfg.middlewareReset())
 	mux.Handle("/app/", apiCfg.middlewareMetricsInc(http.StripPrefix("/app", http.FileServer(http.Dir("./")))))
