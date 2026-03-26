@@ -300,9 +300,8 @@ func (cfg *apiConfig) getAllChirps() func(w http.ResponseWriter, r *http.Request
 func (cfg *apiConfig) Login() func(w http.ResponseWriter, r *http.Request) {
 	return func(w http.ResponseWriter, r *http.Request) {
 		type User struct {
-			Email     string `json:"email"`
-			Password  string `json:"password"`
-			ExpInSecs int    `json:"expires_in_seconds,omitempty"`
+			Email    string `json:"email"`
+			Password string `json:"password"`
 		}
 		defer r.Body.Close()
 
@@ -326,32 +325,39 @@ func (cfg *apiConfig) Login() func(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		newExpInSecs := user.ExpInSecs
-		if newExpInSecs == 0 || newExpInSecs > 3600 {
-			newExpInSecs = 3600
-		}
-
-		token, err := auth.MakeJWT(dbUser.ID, cfg.secret, time.Second*time.Duration(newExpInSecs))
+		token, err := auth.MakeJWT(dbUser.ID, cfg.secret, time.Second*time.Duration(3600))
 
 		if err != nil {
 			respondWithError(w, 500, "failed to create auth token")
 			return
 		}
 
+		refreshToken, err := cfg.dbQueries.CreateRefreshToken(r.Context(), database.CreateRefreshTokenParams{
+			Token:     auth.MakeRefreshToken(),
+			ExpiresAt: time.Now().AddDate(0, 0, 60),
+			UserID:    dbUser.ID,
+		})
+		if err != nil {
+			respondWithError(w, 500, "failed to create refresh token")
+			return
+		}
+
 		type responseUser struct {
-			Id        string `json:"id"`
-			CreatedAt string `json:"created_at"`
-			UpdatedAt string `json:"updated_at"`
-			Email     string `json:"email"`
-			Token     string `json:"token"`
+			Id           string `json:"id"`
+			CreatedAt    string `json:"created_at"`
+			UpdatedAt    string `json:"updated_at"`
+			Email        string `json:"email"`
+			Token        string `json:"token"`
+			RefreshToken string `json:"refresh_token"`
 		}
 
 		resp := responseUser{
-			Id:        dbUser.ID.String(),
-			CreatedAt: dbUser.CreatedAt.UTC().Format(time.RFC3339),
-			UpdatedAt: dbUser.UpdatedAt.UTC().Format(time.RFC3339),
-			Email:     dbUser.Email,
-			Token:     token,
+			Id:           dbUser.ID.String(),
+			CreatedAt:    dbUser.CreatedAt.UTC().Format(time.RFC3339),
+			UpdatedAt:    dbUser.UpdatedAt.UTC().Format(time.RFC3339),
+			Email:        dbUser.Email,
+			Token:        token,
+			RefreshToken: refreshToken.Token,
 		}
 
 		data, err := json.Marshal(&resp)
@@ -363,6 +369,216 @@ func (cfg *apiConfig) Login() func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("content-type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		w.Write(data)
+	}
+}
+
+func (cfg *apiConfig) Refresh() func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		refreshToken, err := auth.GetBearerToken(r.Header)
+		if err != nil {
+			respondWithError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+
+		dbRefreshToken, err := cfg.dbQueries.GetRefreshToken(r.Context(), refreshToken)
+		if err != nil {
+			respondWithError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+		var dbRefreshTokenRevocationTime *time.Time
+		if dbRefreshToken.RevokedAt.Valid {
+			dbRefreshTokenRevocationTime = &dbRefreshToken.RevokedAt.Time
+		} else {
+			dbRefreshTokenRevocationTime = nil
+		}
+
+		if dbRefreshToken.ExpiresAt.Before(time.Now()) ||
+			(dbRefreshTokenRevocationTime != nil && dbRefreshTokenRevocationTime.Before(time.Now())) {
+			respondWithError(w, http.StatusUnauthorized, "refresh token expired")
+			return
+		}
+		userId := dbRefreshToken.UserID
+		newAccessToken, err := auth.MakeJWT(userId, cfg.secret, time.Duration(3600*time.Second))
+		if err != nil {
+			respondWithError(w, 500, "failed to generate new access token")
+			return
+		}
+
+		type jsonResponse struct {
+			Token string `json:"token"`
+		}
+
+		res := jsonResponse{
+			Token: newAccessToken,
+		}
+
+		dat, err := json.Marshal(&res)
+		if err != nil {
+			respondWithError(w, 500, err.Error())
+			return
+		}
+
+		w.Header().Set("content-type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write(dat)
+	}
+}
+
+func (cfg *apiConfig) Revoke() func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		refreshToken, err := auth.GetBearerToken(r.Header)
+		if err != nil {
+			respondWithError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+
+		err = cfg.dbQueries.RevokeRefreshToken(r.Context(), refreshToken)
+		if err != nil {
+			respondWithError(w, 500, err.Error())
+			return
+		}
+
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func (cfg *apiConfig) UpdateUser() func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		type User struct {
+			Email    string `json:"email"`
+			Password string `json:"password"`
+		}
+		defer r.Body.Close()
+
+		authToken, err := auth.GetBearerToken(r.Header)
+		if err != nil {
+			respondWithError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+
+		userID, err := auth.ValidateJWT(authToken, cfg.secret)
+		if err != nil {
+			respondWithError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+
+		var user User
+		decoder := json.NewDecoder(r.Body)
+		err = decoder.Decode(&user)
+		if err != nil {
+			respondWithError(w, 500, "could not decode request body")
+			return
+		}
+
+		newPw, err := auth.HashPassword(user.Password)
+		if err != nil {
+			respondWithError(w, 500, "failed to update credentials")
+			return
+		}
+
+		dbUser, err := cfg.dbQueries.UpdateUser(r.Context(), database.UpdateUserParams{
+			ID:             userID,
+			Email:          user.Email,
+			HashedPassword: newPw,
+		})
+
+		if err != nil {
+			respondWithError(w, 500, "failed to update user")
+			return
+		}
+
+		token, err := auth.MakeJWT(dbUser.ID, cfg.secret, time.Second*time.Duration(3600))
+
+		if err != nil {
+			respondWithError(w, 500, "failed to create auth token")
+			return
+		}
+
+		refreshToken, err := cfg.dbQueries.CreateRefreshToken(r.Context(), database.CreateRefreshTokenParams{
+			Token:     auth.MakeRefreshToken(),
+			ExpiresAt: time.Now().AddDate(0, 0, 60),
+			UserID:    dbUser.ID,
+		})
+		if err != nil {
+			respondWithError(w, 500, "failed to create refresh token")
+			return
+		}
+
+		type responseUser struct {
+			Id           string `json:"id"`
+			CreatedAt    string `json:"created_at"`
+			UpdatedAt    string `json:"updated_at"`
+			Email        string `json:"email"`
+			Token        string `json:"token"`
+			RefreshToken string `json:"refresh_token"`
+		}
+
+		resp := responseUser{
+			Id:           dbUser.ID.String(),
+			CreatedAt:    dbUser.CreatedAt.UTC().Format(time.RFC3339),
+			UpdatedAt:    dbUser.UpdatedAt.UTC().Format(time.RFC3339),
+			Email:        dbUser.Email,
+			Token:        token,
+			RefreshToken: refreshToken.Token,
+		}
+
+		data, err := json.Marshal(&resp)
+		if err != nil {
+			respondWithError(w, 500, "could not marshal user type")
+			return
+		}
+
+		w.Header().Set("content-type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		w.Write(data)
+	}
+}
+
+func (cfg *apiConfig) DeleteChirp() func(w http.ResponseWriter, r *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		authToken, err := auth.GetBearerToken(r.Header)
+		if err != nil {
+			respondWithError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+
+		userID, err := auth.ValidateJWT(authToken, cfg.secret)
+		if err != nil {
+			respondWithError(w, http.StatusUnauthorized, err.Error())
+			return
+		}
+
+		chirpId := r.PathValue("chirpID")
+		if chirpId == "" {
+			respondWithError(w, 404, "path for chirp not found")
+			return
+		}
+
+		chirpUuid, err := uuid.Parse(chirpId)
+		if err != nil {
+			respondWithError(w, 500, "could not parse id to uuid")
+			return
+		}
+
+		chirp, err := cfg.dbQueries.GetChirp(r.Context(), chirpUuid)
+		if err != nil {
+			respondWithError(w, 404, "could not locate chirp with id")
+			return
+		}
+
+		if chirp.UserID != userID {
+			respondWithError(w, 403, "you do not have permissions to delete this chirp!")
+			return
+		}
+
+		err = cfg.dbQueries.DeleteChirp(r.Context(), chirp.ID)
+		if err != nil {
+			respondWithError(w, 500, err.Error())
+			return
+		}
+
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
@@ -384,6 +600,10 @@ func main() {
 		secret:    secret,
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("DELETE /api/chirps/{chirpID}", apiCfg.DeleteChirp())
+	mux.HandleFunc("PUT /api/users", apiCfg.UpdateUser())
+	mux.HandleFunc("POST /api/revoke", apiCfg.Revoke())
+	mux.HandleFunc("POST /api/refresh", apiCfg.Refresh())
 	mux.HandleFunc("POST /api/login", apiCfg.Login())
 	mux.HandleFunc("GET /api/chirps/{chirpID}", apiCfg.getChirp())
 	mux.HandleFunc("GET /api/chirps", apiCfg.getAllChirps())
